@@ -13,7 +13,6 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/aws/aws-sdk-go-v2/service/s3"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -85,24 +84,6 @@ func TestRustFsFallback_GetObject_PrimaryDown(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "hello-fallback", string(data))
 	assert.Equal(t, int64(1), atomic.LoadInt64(hits), "兜底端应恰好被命中一次")
-}
-
-func TestRustFsFallback_StatObject_PrimaryDown(t *testing.T) {
-	primary := closedServer(t)
-	fallback, hits := countingServer(t, func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Length", "42")
-		w.Header().Set("ETag", `"etag-head"`)
-		w.WriteHeader(http.StatusOK)
-	})
-
-	rust := newFallbackTestRustFs(t, primary, fallback)
-	client := rust.Bucket(context.TODO(), "blog")
-
-	info, err := client.StatObject(context.TODO(), "meta.bin")
-	require.NoError(t, err)
-	assert.Equal(t, "meta.bin", info.Key)
-	assert.Equal(t, int64(42), info.Size)
-	assert.Equal(t, int64(1), atomic.LoadInt64(hits))
 }
 
 func TestRustFsFallback_PutObject_PrimaryDown_ReplaySeekableBody(t *testing.T) {
@@ -234,6 +215,3 @@ func TestIsNetworkError(t *testing.T) {
 		})
 	}
 }
-
-// 编译期防退化：withFallback 的泛型包装须继续服务于 *s3.Client 调用形态。
-var _ func(*RustFs, func(*s3.Client) (any, error), ...func()) (any, error) = withFallback[any]

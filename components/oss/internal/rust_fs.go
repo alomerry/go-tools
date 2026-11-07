@@ -99,14 +99,14 @@ func newS3Client(endpoint, accessKey, secretKey string) (*s3.Client, error) {
 
 // UploadFromLocal uploads a local file to the bound bucket. It is a convenience
 // helper on top of PutObject and is not part of the meta.OSSClient contract.
-// Body 为 *os.File（可重放），兜底重试前回卷到初始位置（见 fallback.go）。
+// Body 为刚打开的 *os.File（可重放且从 0 起），兜底重试前直接回卷到文件头
+// （见 fallback.go）。
 func (r *RustFs) UploadFromLocal(ctx context.Context, filePath, ossPath string) (any, error) {
 	file, err := os.Open(filePath)
 	if err != nil {
 		return nil, err
 	}
 	defer file.Close()
-	offset, _ := file.Seek(0, io.SeekCurrent)
 	resp, err := withFallback(r, func(client *s3.Client) (*s3.PutObjectOutput, error) {
 		return client.PutObject(ctx, &s3.PutObjectInput{
 			Bucket:      &r.bucket,
@@ -115,7 +115,7 @@ func (r *RustFs) UploadFromLocal(ctx context.Context, filePath, ossPath string) 
 			ContentType: aws.String(contentTypeByObjectKey(ossPath)),
 		})
 	}, func() {
-		_, _ = file.Seek(offset, io.SeekStart)
+		_, _ = file.Seek(0, io.SeekStart)
 	})
 	if err != nil {
 		return nil, err
