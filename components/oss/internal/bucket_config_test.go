@@ -88,7 +88,7 @@ func newStubRustFs(t *testing.T, stub *stubS3) *RustFs {
 	t.Helper()
 	srv := httptest.NewServer(stub)
 	t.Cleanup(srv.Close)
-	rust, err := newRustFs(srv.URL, "ak", "sk")
+	rust, err := newRustFs(srv.URL, "", "ak", "sk")
 	require.NoError(t, err)
 	return rust
 }

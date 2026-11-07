@@ -20,12 +20,19 @@ import (
 
 type RustFs struct {
 	client *s3.Client
-	bucket string
+	// fallback 兜底端 S3 客户端（公网 frp 链路，同凭据）：数据面操作在主端
+	// 网络类失败时经其重试一次，见 fallback.go。未配置兜底端或与主端相同时
+	// 为 nil，行为与无兜底完全一致。
+	fallback         *s3.Client
+	endpoint         string
+	fallbackEndpoint string
+	bucket           string
 }
 
 func NewDefaultRustFs() (meta.OSSClient, error) {
 	return newRustFs(
 		env.GetRustfsEndpoint(),
+		"",
 		env.GetRustfsAccessKey(),
 		env.GetRustfsSecretKey(),
 	)
@@ -37,12 +44,32 @@ func NewRustFs(cfg model.Config) (meta.OSSClient, error) {
 		cfg = *ext.Apollo().RustFs()
 	}
 
-	return newRustFs(cfg.Endpoint, cfg.AccessKey, cfg.SecretKey)
+	return newRustFs(cfg.Endpoint, cfg.FrpEndpoint, cfg.AccessKey, cfg.SecretKey)
 }
 
-func newRustFs(endpoint, accessKey, secretKey string) (*RustFs, error) {
-	r := &RustFs{}
+// newRustFs 构造 RustFs：endpoint 为主数据面端点；fallbackEndpoint 为公网
+// 兜底端点（rust-fs.config 的 frpEndpoint），为空或与主端相同时不启用兜底。
+// 构造纯配置无网络 I/O，端点不可达的代价只在首个请求发生时体现。
+func newRustFs(endpoint, fallbackEndpoint, accessKey, secretKey string) (*RustFs, error) {
+	client, err := newS3Client(endpoint, accessKey, secretKey)
+	if err != nil {
+		return nil, err
+	}
+	r := &RustFs{client: client, endpoint: endpoint}
 
+	if fallbackEndpoint != "" && fallbackEndpoint != endpoint {
+		fallback, err := newS3Client(fallbackEndpoint, accessKey, secretKey)
+		if err != nil {
+			return nil, err
+		}
+		r.fallback = fallback
+		r.fallbackEndpoint = fallbackEndpoint
+	}
+
+	return r, nil
+}
+
+func newS3Client(endpoint, accessKey, secretKey string) (*s3.Client, error) {
 	resolver := aws.EndpointResolverWithOptionsFunc(
 		func(service, region string, options ...interface{}) (aws.Endpoint, error) {
 			return aws.Endpoint{
@@ -65,26 +92,30 @@ func newRustFs(endpoint, accessKey, secretKey string) (*RustFs, error) {
 	}
 
 	// build S3 client
-	r.client = s3.NewFromConfig(cfg, func(o *s3.Options) {
+	return s3.NewFromConfig(cfg, func(o *s3.Options) {
 		o.UsePathStyle = true
-	})
-
-	return r, nil
+	}), nil
 }
 
 // UploadFromLocal uploads a local file to the bound bucket. It is a convenience
 // helper on top of PutObject and is not part of the meta.OSSClient contract.
+// Body 为 *os.File（可重放），兜底重试前回卷到初始位置（见 fallback.go）。
 func (r *RustFs) UploadFromLocal(ctx context.Context, filePath, ossPath string) (any, error) {
 	file, err := os.Open(filePath)
 	if err != nil {
 		return nil, err
 	}
 	defer file.Close()
-	resp, err := r.client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket:      &r.bucket,
-		Key:         &ossPath,
-		Body:        file,
-		ContentType: aws.String(contentTypeByObjectKey(ossPath)),
+	offset, _ := file.Seek(0, io.SeekCurrent)
+	resp, err := withFallback(r, func(client *s3.Client) (*s3.PutObjectOutput, error) {
+		return client.PutObject(ctx, &s3.PutObjectInput{
+			Bucket:      &r.bucket,
+			Key:         &ossPath,
+			Body:        file,
+			ContentType: aws.String(contentTypeByObjectKey(ossPath)),
+		})
+	}, func() {
+		_, _ = file.Seek(offset, io.SeekStart)
 	})
 	if err != nil {
 		return nil, err
@@ -92,6 +123,8 @@ func (r *RustFs) UploadFromLocal(ctx context.Context, filePath, ossPath string) 
 	return resp, nil
 }
 
+// PutObject 兜底仅对可重放 body（io.Seeker）启用，重试前回卷到初始位置；
+// 不可重放 body 半程读取后重传会静默截断数据，不参与兜底（主端原样返回）。
 func (r *RustFs) PutObject(ctx context.Context, objectKey string, reader io.Reader, objectSize int64) error {
 	input := &s3.PutObjectInput{
 		Bucket:      &r.bucket,
@@ -102,14 +135,27 @@ func (r *RustFs) PutObject(ctx context.Context, objectKey string, reader io.Read
 	if objectSize > 0 {
 		input.ContentLength = aws.Int64(objectSize)
 	}
-	_, err := r.client.PutObject(ctx, input)
+
+	put := func(client *s3.Client) (*s3.PutObjectOutput, error) {
+		return client.PutObject(ctx, input)
+	}
+	if seeker, replayable := reader.(io.Seeker); replayable {
+		offset, _ := seeker.Seek(0, io.SeekCurrent)
+		_, err := withFallback(r, put, func() {
+			_, _ = seeker.Seek(offset, io.SeekStart)
+		})
+		return err
+	}
+	_, err := put(r.client)
 	return err
 }
 
 func (r *RustFs) GetObject(ctx context.Context, objectKey string) (io.ReadCloser, error) {
-	resp, err := r.client.GetObject(ctx, &s3.GetObjectInput{
-		Bucket: &r.bucket,
-		Key:    &objectKey,
+	resp, err := withFallback(r, func(client *s3.Client) (*s3.GetObjectOutput, error) {
+		return client.GetObject(ctx, &s3.GetObjectInput{
+			Bucket: &r.bucket,
+			Key:    &objectKey,
+		})
 	})
 	if err != nil {
 		return nil, err
@@ -118,9 +164,11 @@ func (r *RustFs) GetObject(ctx context.Context, objectKey string) (io.ReadCloser
 }
 
 func (r *RustFs) DownloadToFile(ctx context.Context, objectKey string) (string, error) {
-	resp, err := r.client.GetObject(ctx, &s3.GetObjectInput{
-		Bucket: &r.bucket,
-		Key:    &objectKey,
+	resp, err := withFallback(r, func(client *s3.Client) (*s3.GetObjectOutput, error) {
+		return client.GetObject(ctx, &s3.GetObjectInput{
+			Bucket: &r.bucket,
+			Key:    &objectKey,
+		})
 	})
 	if err != nil {
 		return "", err
@@ -134,17 +182,21 @@ func (r *RustFs) DownloadToFile(ctx context.Context, objectKey string) (string, 
 }
 
 func (r *RustFs) RemoveObject(ctx context.Context, objectKey string) error {
-	_, err := r.client.DeleteObject(ctx, &s3.DeleteObjectInput{
-		Bucket: &r.bucket,
-		Key:    &objectKey,
+	_, err := withFallback(r, func(client *s3.Client) (*s3.DeleteObjectOutput, error) {
+		return client.DeleteObject(ctx, &s3.DeleteObjectInput{
+			Bucket: &r.bucket,
+			Key:    &objectKey,
+		})
 	})
 	return err
 }
 
 func (r *RustFs) StatObject(ctx context.Context, objectKey string) (meta.ObjectInfo, error) {
-	resp, err := r.client.HeadObject(ctx, &s3.HeadObjectInput{
-		Bucket: &r.bucket,
-		Key:    &objectKey,
+	resp, err := withFallback(r, func(client *s3.Client) (*s3.HeadObjectOutput, error) {
+		return client.HeadObject(ctx, &s3.HeadObjectInput{
+			Bucket: &r.bucket,
+			Key:    &objectKey,
+		})
 	})
 	if err != nil {
 		return meta.ObjectInfo{}, err
@@ -164,6 +216,9 @@ func (r *RustFs) StatObject(ctx context.Context, objectKey string) (meta.ObjectI
 	return info, nil
 }
 
+// PresignedGetObject/PresignedPutObject 为纯签名（无网络 I/O），错误只可能
+// 来自签名/入参而非链路，不参与兜底；预签名 URL 落在哪个 host 由调用方选择
+// 的客户端（public/frp presign 客户端）决定。
 func (r *RustFs) PresignedGetObject(ctx context.Context, objectKey string, expiry time.Duration) (string, error) {
 	presigner := s3.NewPresignClient(r.client)
 	req, err := presigner.PresignGetObject(ctx, &s3.GetObjectInput{
@@ -189,7 +244,9 @@ func (r *RustFs) PresignedPutObject(ctx context.Context, objectKey string, expir
 }
 
 func (r *RustFs) CreateBucket(ctx context.Context, bucketName string) error {
-	_, err := r.client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: &bucketName})
+	_, err := withFallback(r, func(client *s3.Client) (*s3.CreateBucketOutput, error) {
+		return client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: &bucketName})
+	})
 	return err
 }
 
@@ -207,56 +264,64 @@ func (r *RustFs) ListObjects(ctx context.Context, bucketName string, prefix stri
 		input.Delimiter = &delim
 	}
 
-	paginator := s3.NewListObjectsV2Paginator(r.client, input)
-	results := make([]meta.ObjectInfo, 0)
-	for paginator.HasMorePages() {
-		page, err := paginator.NextPage(ctx)
-		if err != nil {
-			return nil, err
-		}
-		for _, obj := range page.Contents {
-			info := meta.ObjectInfo{
-				Key:          aws.ToString(obj.Key),
-				Size:         aws.ToInt64(obj.Size),
-				LastModified: aws.ToTime(obj.LastModified),
+	return withFallback(r, func(client *s3.Client) ([]meta.ObjectInfo, error) {
+		paginator := s3.NewListObjectsV2Paginator(client, input)
+		results := make([]meta.ObjectInfo, 0)
+		for paginator.HasMorePages() {
+			page, err := paginator.NextPage(ctx)
+			if err != nil {
+				return nil, err
 			}
-			if obj.ETag != nil {
-				info.ETag = *obj.ETag
+			for _, obj := range page.Contents {
+				info := meta.ObjectInfo{
+					Key:          aws.ToString(obj.Key),
+					Size:         aws.ToInt64(obj.Size),
+					LastModified: aws.ToTime(obj.LastModified),
+				}
+				if obj.ETag != nil {
+					info.ETag = *obj.ETag
+				}
+				results = append(results, info)
 			}
-			results = append(results, info)
 		}
-	}
-	return results, nil
+		return results, nil
+	})
 }
 
 func (r *RustFs) RemoveBucket(ctx context.Context, bucketName string) error {
-	_, err := r.client.DeleteBucket(ctx, &s3.DeleteBucketInput{
-		Bucket: &bucketName,
+	_, err := withFallback(r, func(client *s3.Client) (*s3.DeleteBucketOutput, error) {
+		return client.DeleteBucket(ctx, &s3.DeleteBucketInput{
+			Bucket: &bucketName,
+		})
 	})
 	return err
 }
 
 func (r *RustFs) ListBuckets(ctx context.Context) ([]meta.Bucket, error) {
-	paginator := s3.NewListBucketsPaginator(r.client, &s3.ListBucketsInput{})
-	results := make([]meta.Bucket, 0)
-	for paginator.HasMorePages() {
-		page, err := paginator.NextPage(ctx)
-		if err != nil {
-			return nil, err
+	return withFallback(r, func(client *s3.Client) ([]meta.Bucket, error) {
+		paginator := s3.NewListBucketsPaginator(client, &s3.ListBucketsInput{})
+		results := make([]meta.Bucket, 0)
+		for paginator.HasMorePages() {
+			page, err := paginator.NextPage(ctx)
+			if err != nil {
+				return nil, err
+			}
+			for _, bucket := range page.Buckets {
+				results = append(results, meta.Bucket{
+					Name:         aws.ToString(bucket.Name),
+					CreationDate: aws.ToTime(bucket.CreationDate),
+				})
+			}
 		}
-		for _, bucket := range page.Buckets {
-			results = append(results, meta.Bucket{
-				Name:         aws.ToString(bucket.Name),
-				CreationDate: aws.ToTime(bucket.CreationDate),
-			})
-		}
-	}
-	return results, nil
+		return results, nil
+	})
 }
 
 func (r *RustFs) ListObjectsPage(ctx context.Context, bucketName string, prefix string, continuationToken string, recursive bool, maxKeys int32) (meta.ObjectPage, error) {
 	// 与 R2 共用 ListObjectsV2 单页语义（见 listObjectsV2Page）
-	return listObjectsV2Page(ctx, r.client, bucketName, prefix, continuationToken, recursive, maxKeys)
+	return withFallback(r, func(client *s3.Client) (meta.ObjectPage, error) {
+		return listObjectsV2Page(ctx, client, bucketName, prefix, continuationToken, recursive, maxKeys)
+	})
 }
 
 // listObjectsV2Page 执行一次 ListObjectsV2 单页调用：continuationToken/
@@ -313,67 +378,105 @@ func listObjectsV2Page(ctx context.Context, client *s3.Client, bucketName string
 // (CreateBucket/RemoveBucket/ListObjects) still take an explicit bucketName.
 func (r *RustFs) Bucket(_ context.Context, bucketName string) meta.OSSClient {
 	return &RustFs{
-		client: r.client,
-		bucket: bucketName,
+		client:           r.client,
+		fallback:         r.fallback,
+		endpoint:         r.endpoint,
+		fallbackEndpoint: r.fallbackEndpoint,
+		bucket:           bucketName,
 	}
 }
 
 // --- 桶配置（meta.OSSClient 扩展）：全部委托 internal/bucket_config.go 的
 // S3 共享实现，双实例（rustfs/R2）同语义；R2 不支持项由共享层归一为
-// meta.ErrBucketConfigUnsupported。 ---
+// meta.ErrBucketConfigUnsupported。数据面调用统一经 withFallback 兜底。 ---
 
 func (r *RustFs) GetBucketPolicy(ctx context.Context, bucketName string) (string, error) {
-	return s3GetBucketPolicy(ctx, r.client, bucketName)
+	return withFallback(r, func(client *s3.Client) (string, error) {
+		return s3GetBucketPolicy(ctx, client, bucketName)
+	})
 }
 
 func (r *RustFs) PutBucketPolicy(ctx context.Context, bucketName string, policyJSON string) error {
-	return s3PutBucketPolicy(ctx, r.client, bucketName, policyJSON)
+	_, err := withFallback(r, func(client *s3.Client) (struct{}, error) {
+		return struct{}{}, s3PutBucketPolicy(ctx, client, bucketName, policyJSON)
+	})
+	return err
 }
 
 func (r *RustFs) GetBucketLifecycle(ctx context.Context, bucketName string) ([]meta.LifecycleRule, error) {
-	return s3GetBucketLifecycle(ctx, r.client, bucketName)
+	return withFallback(r, func(client *s3.Client) ([]meta.LifecycleRule, error) {
+		return s3GetBucketLifecycle(ctx, client, bucketName)
+	})
 }
 
 func (r *RustFs) PutBucketLifecycle(ctx context.Context, bucketName string, rules []meta.LifecycleRule) error {
-	return s3PutBucketLifecycle(ctx, r.client, bucketName, rules)
+	_, err := withFallback(r, func(client *s3.Client) (struct{}, error) {
+		return struct{}{}, s3PutBucketLifecycle(ctx, client, bucketName, rules)
+	})
+	return err
 }
 
 func (r *RustFs) GetBucketVersioning(ctx context.Context, bucketName string) (meta.BucketVersioning, error) {
-	return s3GetBucketVersioning(ctx, r.client, bucketName)
+	return withFallback(r, func(client *s3.Client) (meta.BucketVersioning, error) {
+		return s3GetBucketVersioning(ctx, client, bucketName)
+	})
 }
 
 func (r *RustFs) SetBucketVersioning(ctx context.Context, bucketName string, enabled bool) error {
-	return s3SetBucketVersioning(ctx, r.client, bucketName, enabled)
+	_, err := withFallback(r, func(client *s3.Client) (struct{}, error) {
+		return struct{}{}, s3SetBucketVersioning(ctx, client, bucketName, enabled)
+	})
+	return err
 }
 
 func (r *RustFs) GetBucketEncryption(ctx context.Context, bucketName string) (meta.BucketEncryption, error) {
-	return s3GetBucketEncryption(ctx, r.client, bucketName)
+	return withFallback(r, func(client *s3.Client) (meta.BucketEncryption, error) {
+		return s3GetBucketEncryption(ctx, client, bucketName)
+	})
 }
 
 func (r *RustFs) PutBucketEncryption(ctx context.Context, bucketName string, cfg meta.BucketEncryption) error {
-	return s3PutBucketEncryption(ctx, r.client, bucketName, cfg)
+	_, err := withFallback(r, func(client *s3.Client) (struct{}, error) {
+		return struct{}{}, s3PutBucketEncryption(ctx, client, bucketName, cfg)
+	})
+	return err
 }
 
 func (r *RustFs) GetBucketCORS(ctx context.Context, bucketName string) ([]meta.CORSRule, error) {
-	return s3GetBucketCORS(ctx, r.client, bucketName)
+	return withFallback(r, func(client *s3.Client) ([]meta.CORSRule, error) {
+		return s3GetBucketCORS(ctx, client, bucketName)
+	})
 }
 
 func (r *RustFs) PutBucketCORS(ctx context.Context, bucketName string, rules []meta.CORSRule) error {
-	return s3PutBucketCORS(ctx, r.client, bucketName, rules)
+	_, err := withFallback(r, func(client *s3.Client) (struct{}, error) {
+		return struct{}{}, s3PutBucketCORS(ctx, client, bucketName, rules)
+	})
+	return err
 }
 
 func (r *RustFs) GetBucketReferer(ctx context.Context, bucketName string) (meta.RefererConfig, error) {
-	return s3GetBucketReferer(ctx, r.client, bucketName)
+	return withFallback(r, func(client *s3.Client) (meta.RefererConfig, error) {
+		return s3GetBucketReferer(ctx, client, bucketName)
+	})
 }
 
 func (r *RustFs) PutBucketReferer(ctx context.Context, bucketName string, cfg meta.RefererConfig) error {
-	return s3PutBucketReferer(ctx, r.client, bucketName, cfg)
+	_, err := withFallback(r, func(client *s3.Client) (struct{}, error) {
+		return struct{}{}, s3PutBucketReferer(ctx, client, bucketName, cfg)
+	})
+	return err
 }
 
 func (r *RustFs) GetBucketQuota(ctx context.Context, bucketName string) (meta.BucketQuota, error) {
-	return s3GetBucketQuota(ctx, r.client, bucketName)
+	return withFallback(r, func(client *s3.Client) (meta.BucketQuota, error) {
+		return s3GetBucketQuota(ctx, client, bucketName)
+	})
 }
 
 func (r *RustFs) PutBucketQuota(ctx context.Context, bucketName string, quota meta.BucketQuota) error {
-	return s3PutBucketQuota(ctx, r.client, bucketName, quota)
+	_, err := withFallback(r, func(client *s3.Client) (struct{}, error) {
+		return struct{}{}, s3PutBucketQuota(ctx, client, bucketName, quota)
+	})
+	return err
 }
