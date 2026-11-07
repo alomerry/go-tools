@@ -2,6 +2,7 @@ package internal
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 )
 
 type RustFs struct {
@@ -114,8 +116,9 @@ func (r *RustFs) UploadFromLocal(ctx context.Context, filePath, ossPath string) 
 			Body:        file,
 			ContentType: aws.String(contentTypeByObjectKey(ossPath)),
 		})
-	}, func() {
-		_, _ = file.Seek(0, io.SeekStart)
+	}, func() error {
+		_, serr := file.Seek(0, io.SeekStart)
+		return serr
 	})
 	if err != nil {
 		return nil, err
@@ -124,7 +127,8 @@ func (r *RustFs) UploadFromLocal(ctx context.Context, filePath, ossPath string) 
 }
 
 // PutObject 兜底仅对可重放 body（io.Seeker）启用，重试前回卷到初始位置；
-// 不可重放 body 半程读取后重传会静默截断数据，不参与兜底（主端原样返回）。
+// 不可重放 body、位置捕获失败或回卷失败时仅主端执行（body 状态不确定时
+// 重传会静默截断数据，宁失败也不发不完整数据，见 withFallback）。
 func (r *RustFs) PutObject(ctx context.Context, objectKey string, reader io.Reader, objectSize int64) error {
 	input := &s3.PutObjectInput{
 		Bucket:      &r.bucket,
@@ -139,14 +143,21 @@ func (r *RustFs) PutObject(ctx context.Context, objectKey string, reader io.Read
 	put := func(client *s3.Client) (*s3.PutObjectOutput, error) {
 		return client.PutObject(ctx, input)
 	}
-	if seeker, replayable := reader.(io.Seeker); replayable {
-		offset, _ := seeker.Seek(0, io.SeekCurrent)
-		_, err := withFallback(r, put, func() {
-			_, _ = seeker.Seek(offset, io.SeekStart)
-		})
+	seeker, replayable := reader.(io.Seeker)
+	if !replayable {
+		_, err := put(r.client)
 		return err
 	}
-	_, err := put(r.client)
+	offset, serr := seeker.Seek(0, io.SeekCurrent)
+	if serr != nil {
+		// 位置捕获失败：重放基准缺失，放弃兜底仅主端执行。
+		_, err := put(r.client)
+		return err
+	}
+	_, err := withFallback(r, put, func() error {
+		_, serr := seeker.Seek(offset, io.SeekStart)
+		return serr
+	})
 	return err
 }
 
@@ -243,10 +254,21 @@ func (r *RustFs) PresignedPutObject(ctx context.Context, objectKey string, expir
 	return req.URL, nil
 }
 
+// CreateBucket 兜底重试非幂等边界：主端网络类失败时请求可能已在服务端生效
+// （响应未达），兜底端重试同凭据同桶会回 409 BucketAlreadyOwnedByYou——该码
+// 即「同凭据已拥有=目标终态达成」，配置了兜底端时归一为成功；他人持有
+// （BucketAlreadyExists）仍为真实冲突原样透出。仅 CreateBucket 有此处理
+// （其余操作天然幂等或语义上不需要）；未配置兜底端时保持存量报错行为。
 func (r *RustFs) CreateBucket(ctx context.Context, bucketName string) error {
 	_, err := withFallback(r, func(client *s3.Client) (*s3.CreateBucketOutput, error) {
 		return client.CreateBucket(ctx, &s3.CreateBucketInput{Bucket: &bucketName})
 	})
+	if err != nil && r.fallback != nil {
+		var owned *types.BucketAlreadyOwnedByYou
+		if errors.As(err, &owned) {
+			return nil
+		}
+	}
 	return err
 }
 

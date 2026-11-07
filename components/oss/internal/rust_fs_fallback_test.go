@@ -10,9 +10,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -116,6 +119,83 @@ func TestRustFsFallback_PutObject_PrimaryDown_NonSeekableNoFallback(t *testing.T
 	assert.Error(t, err)
 	assert.Empty(t, received)
 	assert.Equal(t, int64(0), atomic.LoadInt64(hits), "不可重放 body 不得兜底")
+}
+
+func TestRustFsFallback_PrimaryDown_FallbackDown(t *testing.T) {
+	// 兜底端也失败：返回兜底端错误（更有可读性），不吞错不假成功。
+	primary := closedServer(t)
+	fallback, hits := countingServer(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = io.WriteString(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>AccessDenied</Code><Message>denied</Message></Error>`)
+	})
+
+	rust := newFallbackTestRustFs(t, primary, fallback)
+	client := rust.Bucket(context.TODO(), "blog")
+
+	_, err := client.GetObject(context.TODO(), "hello.txt")
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "StatusCode: 403", "应返回兜底端错误")
+	assert.Equal(t, int64(1), atomic.LoadInt64(hits), "兜底端应被尝试一次")
+}
+
+func TestRustFsFallback_UploadFromLocal_PrimaryDown(t *testing.T) {
+	primary := closedServer(t)
+	var received []byte
+	fallback, hits := countingServer(t, putObjectHandler(&received))
+
+	rust := newFallbackTestRustFs(t, primary, fallback)
+	// UploadFromLocal 不在 meta.OSSClient 契约上，需断言为具体类型；
+	// Bucket 绑定同样透传兜底客户端。
+	bound, ok := rust.Bucket(context.TODO(), "blog").(*RustFs)
+	require.True(t, ok)
+
+	filePath := filepath.Join(t.TempDir(), "upload.bin")
+	require.NoError(t, os.WriteFile(filePath, []byte("file-payload"), 0o644))
+
+	_, err := bound.UploadFromLocal(context.TODO(), filePath, "upload.bin")
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), atomic.LoadInt64(hits))
+	assert.Equal(t, []byte("file-payload"), received, "兜底端应收到完整文件内容")
+}
+
+// errSeeker 每次 Seek 都失败的 reader：验证位置捕获失败→放弃兜底仅主端执行
+// （P1 语义：body 状态不确定时宁失败也不发不完整数据）。
+type errSeeker struct{ io.Reader }
+
+func (errSeeker) Seek(int64, int) (int64, error) { return 0, errors.New("seek failed") }
+
+func TestRustFsFallback_PutObject_SeekCaptureFailure_NoFallback(t *testing.T) {
+	primary := closedServer(t)
+	var received []byte
+	fallback, hits := countingServer(t, putObjectHandler(&received))
+
+	rust := newFallbackTestRustFs(t, primary, fallback)
+	client := rust.Bucket(context.TODO(), "blog")
+
+	payload := []byte("upload-payload")
+	err := client.PutObject(context.TODO(), "upload.bin", errSeeker{bytes.NewReader(payload)}, int64(len(payload)))
+	assert.Error(t, err)
+	assert.Empty(t, received)
+	assert.Equal(t, int64(0), atomic.LoadInt64(hits), "Seek 捕获失败应放弃兜底")
+}
+
+// TestWithFallback_BeforeRetryError_SkipFallback 钉死 P1 的 withFallback
+// 侧语义：beforeRetry（重放准备）失败→放弃兜底返回主端错误，兜底端零命中。
+func TestWithFallback_BeforeRetryError_SkipFallback(t *testing.T) {
+	primary := closedServer(t)
+	fallback, hits := countingServer(t, getObjectHandler("should-not-be-served"))
+	rust := newFallbackTestRustFs(t, primary, fallback)
+
+	primaryErr := &url.Error{Op: "Post", URL: primary,
+		Err: &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connect: connection refused")}}
+	_, err := withFallback(rust, func(_ *s3.Client) (string, error) {
+		return "", primaryErr
+	}, func() error {
+		return errors.New("rewind failed")
+	})
+	assert.ErrorIs(t, err, primaryErr, "应返回主端错误而非兜底错误")
+	assert.Equal(t, int64(0), atomic.LoadInt64(hits), "beforeRetry 失败不得触达兜底端")
 }
 
 func TestRustFsFallback_BusinessError_NoFallback(t *testing.T) {
