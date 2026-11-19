@@ -76,6 +76,7 @@ go get github.com/alomerry/go-tools
 - **Kubernetes** (`components/k8s`): Kubernetes 客户端，管理 Deployment、Pod、Service 与任意 YAML 资源；含 cAdvisor Pod 用量采集（apiserver proxy）
 - **Tekton** (`components/tekton`): Tekton 客户端（PipelineRun/TaskRun/日志）
 - **SSH** (`components/ssh`): SSH 客户端，支持私钥/密码认证与会话执行，可选主机密钥校验
+- **Proxmox VE** (`components/pve`): PVE REST API（/api2/json）客户端——节点/VM/CT 监控、电源操作、快照管理、创建/删除/迁移与异步任务（UPID）查询；Token 认证，自签证书跳过校验显式 opt-in
 - **gRPC** (`components/grpc`): gRPC 工具（自定义头部匹配器）
 
 ### HTTP

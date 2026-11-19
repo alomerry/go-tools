@@ -78,6 +78,7 @@ This library is organized into four main categories:
 - **Kubernetes** (`components/k8s`): Kubernetes client for managing deployments, pods, services, and arbitrary YAML resources; includes cAdvisor pod usage collection via apiserver proxy
 - **Tekton** (`components/tekton`): Tekton client (PipelineRun/TaskRun/logs)
 - **SSH** (`components/ssh`): SSH client with private key/password auth and optional host key verification
+- **Proxmox VE** (`components/pve`): Proxmox VE REST API client (/api2/json) for node/VM/CT monitoring, power operations, snapshots, guest lifecycle, and async task (UPID) tracking; token auth with opt-in TLS skip-verify
 - **gRPC** (`components/grpc`): gRPC utilities including custom header matchers
 
 ### HTTP
