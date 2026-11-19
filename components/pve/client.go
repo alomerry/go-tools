@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -208,8 +209,9 @@ func decodeData(path string, data json.RawMessage, out any) error {
 }
 
 // extractErrorMessage 从错误 body 提取可读信息：优先 {"errors": {...}} 对象
-// （拼成 "key: value" 行），其次 {"message"/"status": ...}，退化为原文截断。
-// 失败信息不回传 token 等请求头内容。
+// （拼成 "key: value" 行，键按字典序排列保证输出确定——map 无序遍历会让同
+// 一错误体的文案顺序漂移，干扰日志比对与测试断言），其次 {"message"/"status":
+// ...}，退化为原文截断。失败信息不回传 token 等请求头内容。
 func extractErrorMessage(body []byte) string {
 	trimmed := strings.TrimSpace(string(body))
 	if trimmed == "" {
@@ -221,9 +223,14 @@ func extractErrorMessage(body []byte) string {
 		Status  string                     `json:"status"`
 	}
 	if err := json.Unmarshal(body, &structured); err == nil {
+		keys := make([]string, 0, len(structured.Errors))
+		for k := range structured.Errors {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
 		var sb strings.Builder
-		for k, v := range structured.Errors {
-			s := strings.Trim(strings.TrimSpace(string(v)), `"`)
+		for _, k := range keys {
+			s := strings.Trim(strings.TrimSpace(string(structured.Errors[k])), `"`)
 			if sb.Len() > 0 {
 				sb.WriteString("; ")
 			}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 )
 
@@ -32,10 +33,14 @@ type CreateQemuOptions struct {
 	Agent bool
 	// Disk 主磁盘配置：完整键值形如 "scsi0=local-lvm:32,ssd=1"，或省略总线
 	// 写 "local-lvm:32"（默认挂 ide0——显式写 scsi0 更可控，建议带总线）。
+	// 显式键名限设备槽位白名单（netX/scsiX/sataX/ideX/virtioX/efidiskX/
+	// tpmstateX/hostpciX/serialX/usbX），其余键（含 vmid/cores 等 typed 键）
+	// 直接报错——typed 优先不变量不允许经 "key=value" 简写绕过。
 	Disk string
 	// Net 网卡配置：完整键值形如 "net0=virtio,bridge=vmbr0"；简写形态（不带
 	// "netX=" 前缀，如 "virtio,bridge=vmbr0"）仅当首段不含 '=' 时支持（落到
-	// net0）。含 "name=" 子键的值必须带 net0= 前缀。
+	// net0）。含 "name=" 子键的值必须带 net0= 前缀。显式键名同 Disk 限设备
+	// 槽位白名单（"vmid=888" 之类非设备键直接报错）。
 	Net string
 	// Onboot 随节点开机自启。
 	Onboot bool
@@ -90,8 +95,12 @@ func (c *Client) CreateQemu(ctx context.Context, node string, opts CreateQemuOpt
 		"onboot": opts.Onboot,
 		"start":  opts.Start,
 	})
-	applyBusParam(form, "net0", opts.Net)
-	applyBusParam(form, "scsi0", opts.Disk)
+	if err := applyBusParam(form, "net0", opts.Net); err != nil {
+		return "", err
+	}
+	if err := applyBusParam(form, "scsi0", opts.Disk); err != nil {
+		return "", err
+	}
 	return c.postUPID(ctx, "/nodes/"+url.PathEscape(node)+"/qemu", form)
 }
 
@@ -114,7 +123,8 @@ type CreateLxcOptions struct {
 	// RootFS 根文件系统（必填，如 "local-lvm:8" = local-lvm 卷 8GiB）。
 	RootFS string
 	// Net 网卡配置：必须为完整键值形态（如 "net0=name=eth0,bridge=vmbr0,ip=dhcp"）；
-	// 值内含 "name=" 子键，无法省略 net0= 前缀判别。
+	// 值内含 "name=" 子键，无法省略 net0= 前缀判别。显式键名限设备槽位白名单
+	// （同 CreateQemuOptions.Disk），typed 键报错。
 	Net string
 	// Unprivileged 非特权容器（推荐）。
 	Unprivileged bool
@@ -145,18 +155,20 @@ func (c *Client) CreateLxc(ctx context.Context, node string, opts CreateLxcOptio
 	if strings.TrimSpace(opts.RootFS) == "" {
 		return "", errors.New("pve: rootfs is required")
 	}
-	form := url.Values{
-		"vmid":        []string{itoa(opts.VMID)},
-		"ostemplate":  []string{opts.OSTemplate},
-		"rootfs":      []string{opts.RootFS},
-		"hostname":    []string{opts.Hostname},
-		"password":    []string{opts.Password},
-		"features":    []string{opts.Features},
-		"tags":        []string{opts.Tags},
-		"description": []string{opts.Description},
-		"sshkeys":     []string{opts.SSHKeys},
-	}
+	// 与 CreateQemu 同款顺序：extra 先入、typed 后写覆盖（typed 优先）。
+	form := url.Values{}
 	mergeExtra(form, opts.Extra)
+	form.Set("vmid", itoa(opts.VMID))
+	form.Set("ostemplate", opts.OSTemplate)
+	form.Set("rootfs", opts.RootFS)
+	setIfNotNil(form, map[string]string{
+		"hostname":    opts.Hostname,
+		"password":    opts.Password,
+		"features":    opts.Features,
+		"tags":        opts.Tags,
+		"description": opts.Description,
+		"sshkeys":     opts.SSHKeys,
+	})
 	setPositiveInts(form, map[string]int{
 		"cores":  opts.Cores,
 		"memory": opts.MemoryMB,
@@ -167,7 +179,9 @@ func (c *Client) CreateLxc(ctx context.Context, node string, opts CreateLxcOptio
 		"onboot":       opts.Onboot,
 		"start":        opts.Start,
 	})
-	applyBusParam(form, "net0", opts.Net)
+	if err := applyBusParam(form, "net0", opts.Net); err != nil {
+		return "", err
+	}
 	return c.postUPID(ctx, "/nodes/"+url.PathEscape(node)+"/lxc", form)
 }
 
@@ -282,18 +296,30 @@ func setBoolIfTrue(form url.Values, kv map[string]bool) {
 	}
 }
 
+// busKeyRe 挂载类参数显式键名白名单：仅允许 PVE 设备槽位键（netX/scsiX/
+// sataX/ideX/virtioX/efidiskX/tpmstateX/hostpciX/serialX/usbX）。Disk/Net 的
+// "key=value" 简写不允许落在设备槽位之外的任何键上——否则可覆盖 vmid/cores/
+// memory 等 typed 键（执行于 typed set 之后），破坏 typed 优先不变量。
+var busKeyRe = regexp.MustCompile(`^(net|scsi|sata|ide|virtio|efidisk|tpmstate|hostpci|serial|usb)[0-9]+$`)
+
 // applyBusParam 挂载类参数归一："key=value" 形态（key 不含逗号，如
-// "scsi0=local-lvm:32"）按完整键值使用；简写形态（如 "local-lvm:32" /
+// "scsi0=local-lvm:32"）按完整键值使用，键名经设备槽位白名单校验（typed 键
+// 等非设备键返回错误，不发请求）；简写形态（如 "local-lvm:32" /
 // "virtio,bridge=vmbr0"，'=' 前段含逗号或无 '='）落到 defaultKey。
-func applyBusParam(form url.Values, defaultKey, v string) {
+func applyBusParam(form url.Values, defaultKey, v string) error {
 	v = strings.TrimSpace(v)
 	if v == "" {
-		return
+		return nil
 	}
 	idx := strings.Index(v, "=")
 	if idx > 0 && !strings.Contains(v[:idx], ",") {
-		form.Set(v[:idx], v[idx+1:])
-		return
+		key := v[:idx]
+		if !busKeyRe.MatchString(key) {
+			return fmt.Errorf("pve: bus param key %q not allowed (want a device slot like net0/scsi0/sata0/...)", key)
+		}
+		form.Set(key, v[idx+1:])
+		return nil
 	}
 	form.Set(defaultKey, v)
+	return nil
 }
