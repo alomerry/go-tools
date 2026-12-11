@@ -23,7 +23,8 @@ const fallbackProblemType = "error"
 // LogEvent 记录一条事件（span event / 无事务时独立 span）。args 按 cat 语义
 // 以换行拼接，放 data 键。
 func LogEvent(ctx context.Context, mtype, name string, args ...string) {
-	dogsdk.LogEvent(contextOrBackground(ctx), mtype, name, "data", strings.Join(args, "\n"))
+	dogsdk.LogEvent(contextOrBackground(ctx), mtype, name,
+		"data", truncateString(strings.Join(args, "\n"), maxEventData))
 }
 
 // LogError 记录一条错误事件，type 为从 err 推导的错误类别。
@@ -42,7 +43,7 @@ func LogErrorWithType(ctx context.Context, typ string, err error, args ...string
 	}
 	typ = sanitizeType(typ)
 	dogsdk.LogEvent(contextOrBackground(ctx), errorEventType, typ,
-		"message", joinMessage(err.Error(), args...))
+		"message", truncateString(joinMessage(err.Error(), args...), maxProblemMessage))
 }
 
 func contextOrBackground(ctx context.Context) context.Context {
@@ -52,8 +53,8 @@ func contextOrBackground(ctx context.Context) context.Context {
 	return ctx
 }
 
-// sanitizeType 单行化 + 兜底：事件名会作为 dog 的事件类型/名称维度，换行会污染
-// 聚合视图；空值退化为 fallbackProblemType。
+// sanitizeType 单行化 + 截断 + 兜底：事件名会作为 dog 的事件名称维度，换行污染
+// 聚合视图、超长（日志全文可达 KB）把报表维度撑爆；空值退化为 fallbackProblemType。
 func sanitizeType(typ string) string {
 	typ = strings.Map(func(r rune) rune {
 		if r == '\n' || r == '\r' {
@@ -64,7 +65,7 @@ func sanitizeType(typ string) string {
 	if strings.TrimSpace(typ) == "" {
 		return fallbackProblemType
 	}
-	return typ
+	return truncateString(typ, maxProblemType)
 }
 
 // joinMessage 以 problemSeparator 连接非空段。

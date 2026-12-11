@@ -31,7 +31,8 @@ const (
 // 事件类型另有约定，见 event.go）。
 const transactionTypeHTTP = "URL"
 
-// shutdownTimeout 优雅退出时等待 SDK flush 的上限。
+// shutdownTimeout 是门面传给 SDK 的 provider flush 上限（ForceFlush + Shutdown）。
+// SDK 内部还会先做一轮缓冲补传（自带 10s ctx），因此进程退出的最坏耗时约 15s。
 const shutdownTimeout = 5 * time.Second
 
 // Transactor 表示一个 dog 风格的事务（调用段打点），形状与 cat.Transactor 一致。
@@ -54,6 +55,11 @@ type transaction struct {
 }
 
 func (t *transaction) TraceId() string { return t.traceId }
+
+// AddData 按 cat 口径截断单值（日志 hook 会把整行日志塞进 "log" 键）。
+func (t *transaction) AddData(k, v string) {
+	t.Transaction.AddData(k, truncateString(v, maxDataValue))
+}
 
 // ctxKeyTransaction 私有 ctx key，避免与其他组件的 string key 冲突。
 type ctxKeyTransaction struct{}
@@ -113,7 +119,8 @@ func TraceIdFromCtx(ctx context.Context) string {
 }
 
 // Shutdown 刷新并关闭 SDK（优雅退出时挂在 main 的 defer 上），失败只记 Warn，
-// 不影响进程退出。
+// 不影响进程退出。最坏耗时约 15s（缓冲补传 10s + provider flush 5s），k8s 默认
+// 30s 的 terminationGracePeriodSeconds 内安全；调小 grace 的服务需留意。
 func Shutdown() {
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()

@@ -66,6 +66,28 @@ func TestLogEventJoinsArgsIntoData(t *testing.T) {
 	}
 }
 
+func TestLogEventTruncatesData(t *testing.T) {
+	ctx, rec, span := recordingCtx(t)
+	LogEvent(ctx, "Cache", "big", strings.Repeat("x", maxEventData+100))
+	span.End()
+
+	attrs := attrMap(rec.Ended()[0].Events()[0].Attributes)
+	if got := len(attrs[dogsdk.AttrDataPrefix+"data"]); got != maxEventData {
+		t.Fatalf("event data length = %d, want %d", got, maxEventData)
+	}
+}
+
+func TestLogErrorTruncatesMessage(t *testing.T) {
+	ctx, rec, span := recordingCtx(t)
+	LogError(ctx, errors.New(strings.Repeat("y", maxProblemMessage+100)))
+	span.End()
+
+	attrs := attrMap(rec.Ended()[0].Events()[0].Attributes)
+	if got := len(attrs[dogsdk.AttrDataPrefix+"message"]); got != maxProblemMessage {
+		t.Fatalf("problem message length = %d, want %d", got, maxProblemMessage)
+	}
+}
+
 func TestLogErrorDoesNotChangeTransactionStatus(t *testing.T) {
 	ctx, rec, span := recordingCtx(t)
 	LogError(ctx, errors.New("boom"), "host=10.0.0.1")

@@ -78,8 +78,9 @@ func encodeTraceparent(sc trace.SpanContext) string {
 	return carrier.Get(traceparentHeader)
 }
 
-// traceStateFromCtx 返回当前 span 的 tracestate 串；没有则空串。
-func traceStateFromCtx(ctx context.Context) string {
+// TraceStateFromCtx 返回当前 span 的 tracestate 串；没有则空串。供出站 gRPC
+// metadata 与网关 HTTP 头注入（dog 中间件）成对传播 traceparent/tracestate。
+func TraceStateFromCtx(ctx context.Context) string {
 	if ctx == nil {
 		return ""
 	}

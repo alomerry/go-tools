@@ -38,7 +38,7 @@ func OutgoingGRPCMetadata(ctx context.Context) metadata.MD {
 		return nil
 	}
 	md := metadata.Pairs(traceparentHeader, tp)
-	if ts := traceStateFromCtx(ctx); ts != "" {
+	if ts := TraceStateFromCtx(ctx); ts != "" {
 		md.Set(tracestateHeader, ts)
 	}
 	return md

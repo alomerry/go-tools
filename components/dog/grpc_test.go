@@ -48,7 +48,7 @@ func TestIncomingMetadataWithoutTraceparent(t *testing.T) {
 		tracestateHeader, "vendor=value",
 	)
 	ctx := ContextFromIncomingMetadata(metadata.NewIncomingContext(context.Background(), md))
-	if got := traceStateFromCtx(ctx); got != "vendor=value" {
+	if got := TraceStateFromCtx(ctx); got != "vendor=value" {
 		t.Fatalf("tracestate = %q, want vendor=value", got)
 	}
 	out := OutgoingGRPCMetadata(ctx)
