@@ -6,9 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/alomerry/go-tools/components/dog"
-	"github.com/alomerry/go-tools/static/cons"
-	"github.com/alomerry/go-tools/utils"
 	time2 "github.com/alomerry/go-tools/utils/time"
 	"github.com/alomerry/go-tools/utils/trace"
 	"github.com/rs/xid"
@@ -37,18 +34,11 @@ func (c *customFormatter) Format(entry *logrus.Entry) ([]byte, error) {
 		buffer = entry.Buffer
 
 		module  = "-"
-		traceId = trace.GetTraceId(entry.Context, "-")
+		traceId = trace.GetTraceId(entry.Context, "")
 	)
 
 	if entry.Caller != nil {
 		module = fmt.Sprintf("%s:%s:%d", path.Base(entry.Caller.File), entry.Caller.Function, entry.Caller.Line)
-	}
-
-	if entry.Context != nil {
-		traceId = utils.FromCtx(entry.Context, cons.TraceIdKey)
-		if len(traceId) == 0 {
-			traceId = dog.TraceIdFromCtx(entry.Context)
-		}
 	}
 
 	if len(traceId) == 0 {

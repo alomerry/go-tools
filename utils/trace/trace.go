@@ -5,7 +5,6 @@ import (
 
 	"github.com/alomerry/go-tools/components/dog"
 	"github.com/alomerry/go-tools/static/cons"
-	"github.com/alomerry/go-tools/utils"
 	"github.com/rs/xid"
 )
 
@@ -14,16 +13,11 @@ func GetTraceId(ctx context.Context, defaultVal string) string {
 		return defaultVal
 	}
 
-	tid := utils.FromCtx(ctx, cons.TraceIdKey)
-	if len(tid) == 0 {
-		tid = dog.TraceIdFromCtx(ctx)
+	if tid := dog.TraceIdFromCtx(ctx); tid != "" {
+		return tid
 	}
 
-	if len(tid) == 0 {
-		return defaultVal
-	}
-
-	return tid
+	return defaultVal
 }
 
 func GetOrNewTraceId(ctx context.Context) (string, bool) {

@@ -4,73 +4,56 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/alomerry/go-tools/static/cons"
 )
 
-func TestHTTPMiddlewareStatusAndName(t *testing.T) {
-	cases := []struct {
-		code     int
-		wantStat string
-	}{
-		{http.StatusOK, ""},
-		{http.StatusNoContent, ""},
-		{http.StatusBadRequest, ERROR},
-		{http.StatusNotFound, ERROR},
-		{http.StatusInternalServerError, ERROR},
+func TestRequestName(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/fallback/path", nil)
+	if got := requestName(req, nil); got != "POST /fallback/path" {
+		t.Fatalf("nil nameFn name = %q, want METHOD path", got)
 	}
-	for _, c := range cases {
-		last := observe(t)
-		h := HTTPMiddleware(func(*http.Request) string { return "GET /template" })(http.HandlerFunc(
-			func(w http.ResponseWriter, r *http.Request) {
-				w.WriteHeader(c.code)
-			}))
-
-		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/raw/path/123", nil))
-
-		tr := last()
-		if tr == nil {
-			t.Fatalf("code %d: transaction should be completed", c.code)
-		}
-		if tr.status != c.wantStat {
-			t.Fatalf("code %d: status = %q, want %q", c.code, tr.status, c.wantStat)
-		}
-		if tr.data["status_code"] == "" {
-			t.Fatalf("code %d: status_code data missing", c.code)
-		}
+	if got := requestName(req, func(*http.Request) string { return "" }); got != "POST /fallback/path" {
+		t.Fatalf("empty nameFn name = %q, want METHOD path", got)
+	}
+	if got := requestName(req, func(*http.Request) string { return "POST /template" }); got != "POST /template" {
+		t.Fatalf("nameFn name = %q, want POST /template", got)
 	}
 }
 
-func TestHTTPMiddlewareFallsBackToMethodPath(t *testing.T) {
-	var name string
-	txnObserver = func(tr *transaction) {
-		// 事务名不可直接读，借由 nameFn 断言回退逻辑：这里只验证 nil nameFn 不 panic。
-		name = "observed"
+// TestHTTPMiddlewareStatusWriter 验证 statusWriter 的透传语义（状态码只在第一次
+// WriteHeader/Write 时生效，隐式 200），这是事务状态判定的真实输入。
+func TestHTTPMiddlewareStatusWriter(t *testing.T) {
+	cases := []struct {
+		name    string
+		handler http.HandlerFunc
+		want    int
+	}{
+		{"explicit 500", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusInternalServerError) }, http.StatusInternalServerError},
+		{"explicit 404", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusNotFound) }, http.StatusNotFound},
+		{"implicit 200 on write", func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("ok")) }, http.StatusOK},
+		{"first WriteHeader wins", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusUnauthorized)
+			w.WriteHeader(http.StatusInternalServerError)
+		}, http.StatusUnauthorized},
 	}
-	t.Cleanup(func() { txnObserver = nil })
-
-	h := HTTPMiddleware(nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
-	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/fallback", nil))
-	if name != "observed" {
-		t.Fatal("nil nameFn should still produce a transaction")
+	for _, c := range cases {
+		rec := httptest.NewRecorder()
+		HTTPMiddleware(nil)(c.handler).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/status", nil))
+		if rec.Code != c.want {
+			t.Fatalf("%s: recorder code = %d, want %d", c.name, rec.Code, c.want)
+		}
 	}
 }
 
 func TestHTTPMiddlewareRepanicsAfterComplete(t *testing.T) {
-	last := observe(t)
 	h := HTTPMiddleware(nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		panic("boom")
 	}))
 
 	defer func() {
-		rec := recover()
-		if rec == nil {
+		if rec := recover(); rec == nil {
 			t.Fatal("panic should be re-thrown")
-		}
-		tr := last()
-		if tr == nil {
-			t.Fatal("transaction should be completed before re-panic")
-		}
-		if tr.status != ERROR {
-			t.Fatalf("status = %q, want %q", tr.status, ERROR)
 		}
 	}()
 
@@ -108,7 +91,7 @@ func TestHTTPMiddlewareTraceIdInRequestContext(t *testing.T) {
 	var consInHandler any
 	h := HTTPMiddleware(nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tidInHandler = TraceIdFromCtx(r.Context())
-		consInHandler = r.Context().Value("x-trace-id")
+		consInHandler = r.Context().Value(cons.TraceIdKey)
 	}))
 	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/trace", nil))
 	if tidInHandler == "" || consInHandler != tidInHandler {

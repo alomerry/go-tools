@@ -3,10 +3,10 @@ package dog
 import (
 	"context"
 	"crypto/rand"
-	"encoding/hex"
 	"strings"
 
 	"github.com/alomerry/go-tools/static/cons"
+	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 )
 
@@ -52,7 +52,7 @@ func TraceparentFromCtx(ctx context.Context) string {
 		return ""
 	}
 	if sc := trace.SpanContextFromContext(ctx); sc.IsValid() {
-		return formatTraceparent(sc)
+		return encodeTraceparent(sc)
 	}
 	tid := TraceIdFromCtx(ctx)
 	if !IsTraceId(tid) {
@@ -62,7 +62,7 @@ func TraceparentFromCtx(ctx context.Context) string {
 	if err != nil {
 		return ""
 	}
-	return formatTraceparent(trace.NewSpanContext(trace.SpanContextConfig{
+	return encodeTraceparent(trace.NewSpanContext(trace.SpanContextConfig{
 		TraceID:    id,
 		SpanID:     randomSpanId(),
 		TraceFlags: trace.FlagsSampled,
@@ -70,8 +70,16 @@ func TraceparentFromCtx(ctx context.Context) string {
 	}))
 }
 
-// TraceStateFromCtx 返回当前 span 的 tracestate 串；没有则空串。
-func TraceStateFromCtx(ctx context.Context) string {
+// encodeTraceparent 用 OTel W3C propagator 序列化 span context（ctx 里挂的只是
+// 远程只读 span，Inject 不会新建 span）。
+func encodeTraceparent(sc trace.SpanContext) string {
+	carrier := propagation.MapCarrier{}
+	propagation.TraceContext{}.Inject(trace.ContextWithRemoteSpanContext(context.Background(), sc), carrier)
+	return carrier.Get(traceparentHeader)
+}
+
+// traceStateFromCtx 返回当前 span 的 tracestate 串；没有则空串。
+func traceStateFromCtx(ctx context.Context) string {
 	if ctx == nil {
 		return ""
 	}
@@ -97,99 +105,40 @@ func ContextWithTraceId(ctx context.Context, traceId string) context.Context {
 	if err != nil {
 		return ctx
 	}
-	return contextWithRemoteSpan(ctx, trace.NewSpanContext(trace.SpanContextConfig{
+	nctx := trace.ContextWithRemoteSpanContext(ctx, trace.NewSpanContext(trace.SpanContextConfig{
 		TraceID:    id,
 		SpanID:     randomSpanId(),
 		TraceFlags: trace.FlagsSampled,
 		Remote:     true,
 	}))
+	return context.WithValue(nctx, cons.TraceIdKey, traceId)
 }
 
-// ContextWithTraceparent 解析 W3C traceparent（version 00），把远程父 span 挂到
-// ctx 上并把 trace id 写入 cons.TraceIdKey。解析失败时原样返回 ctx。
-func ContextWithTraceparent(ctx context.Context, traceparent string) context.Context {
-	return contextWithTraceparentState(ctx, traceparent, "")
-}
-
+// contextWithTraceparentState 用 OTel W3C propagator 解析 traceparent（+可选
+// tracestate），把远程父 span 挂到 ctx 并把 trace id 写入 cons.TraceIdKey。
+// traceparent 缺失或非法时原样返回 ctx。
 func contextWithTraceparentState(ctx context.Context, traceparent, tracestate string) context.Context {
-	sc, ok := parseTraceparent(traceparent)
-	if !ok {
-		return ctx
-	}
-	if ts, err := trace.ParseTraceState(tracestate); err == nil && ts.Len() > 0 {
-		sc = trace.NewSpanContext(trace.SpanContextConfig{
-			TraceID:    sc.TraceID(),
-			SpanID:     sc.SpanID(),
-			TraceFlags: sc.TraceFlags(),
-			TraceState: ts,
-			Remote:     true,
-		})
-	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return contextWithRemoteSpan(ctx, sc)
-}
-
-// contextWithRemoteSpan 落 ctx：OTel 远程父 span + cons.TraceIdKey（日志链路）。
-func contextWithRemoteSpan(ctx context.Context, sc trace.SpanContext) context.Context {
-	nctx := trace.ContextWithRemoteSpanContext(ctx, sc)
+	if traceparent == "" {
+		return ctx
+	}
+	carrier := propagation.MapCarrier{traceparentHeader: traceparent}
+	if tracestate != "" {
+		carrier.Set(tracestateHeader, tracestate)
+	}
+	nctx := propagation.TraceContext{}.Extract(ctx, carrier)
+	sc := trace.SpanContextFromContext(nctx)
+	if !sc.IsValid() {
+		return ctx
+	}
 	return context.WithValue(nctx, cons.TraceIdKey, sc.TraceID().String())
 }
 
-// parseTraceparent 解析 "00-<32hex>-<16hex>-<2hex>"；不校验 version 的语义演进，
-// 仅接受 4 段且版本/长度/取值合法的形态。
-func parseTraceparent(traceparent string) (trace.SpanContext, bool) {
-	parts := strings.Split(traceparent, "-")
-	if len(parts) != 4 {
-		return trace.SpanContext{}, false
-	}
-	if len(parts[0]) != 2 || len(parts[1]) != 32 || len(parts[2]) != 16 || len(parts[3]) != 2 {
-		return trace.SpanContext{}, false
-	}
-	if _, err := hex.DecodeString(parts[0]); err != nil {
-		return trace.SpanContext{}, false
-	}
-	tid, err := trace.TraceIDFromHex(strings.ToLower(parts[1]))
-	if err != nil || !tid.IsValid() {
-		return trace.SpanContext{}, false
-	}
-	sid, err := trace.SpanIDFromHex(strings.ToLower(parts[2]))
-	if err != nil || !sid.IsValid() {
-		return trace.SpanContext{}, false
-	}
-	flags, err := hex.DecodeString(parts[3])
-	if err != nil || len(flags) != 1 {
-		return trace.SpanContext{}, false
-	}
-	return trace.NewSpanContext(trace.SpanContextConfig{
-		TraceID:    tid,
-		SpanID:     sid,
-		TraceFlags: trace.TraceFlags(flags[0]),
-		Remote:     true,
-	}), true
-}
-
-func formatTraceparent(sc trace.SpanContext) string {
-	return "00-" + sc.TraceID().String() + "-" + sc.SpanID().String() + "-" + byteHex(byte(sc.TraceFlags()))
-}
-
-func byteHex(b byte) string {
-	const digits = "0123456789abcdef"
-	return string([]byte{digits[b>>4], digits[b&0x0f]})
-}
-
-// randomSpanId 生成合法（非全 0）的随机 span id。
+// randomSpanId 生成随机 span id（全 0 概率 2^-64，不值得为此加分支）。
 func randomSpanId() trace.SpanID {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		// 熵源不可用属极端情况：退化为非 0 常量，保证 traceparent 结构合法
-		// （该 id 仅用于出站传播的父引用，不参与本地匹配）。
-		return trace.SpanID{1}
-	}
-	id := trace.SpanID(b)
-	if !id.IsValid() {
-		id = trace.SpanID{1}
-	}
+	var id trace.SpanID
+	_, _ = rand.Read(id[:])
 	return id
 }

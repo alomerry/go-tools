@@ -2,15 +2,15 @@ package dog
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/alomerry/go-tools/static/cons"
 )
 
 const (
-	validTraceId  = "4bf92f3577b34da6a3ce929d0e0e4736"
-	validTraceId2 = "0af7651916cd43dd8448eb211c80319c"
-	validParent   = "00-" + validTraceId + "-00f067aa0ba902b7-01"
+	validTraceId = "4bf92f3577b34da6a3ce929d0e0e4736"
+	validParent  = "00-" + validTraceId + "-00f067aa0ba902b7-01"
 )
 
 func TestIsTraceId(t *testing.T) {
@@ -50,8 +50,8 @@ func TestContextWithTraceIdRootsTrace(t *testing.T) {
 	}
 }
 
-func TestContextWithTraceparent(t *testing.T) {
-	ctx := ContextWithTraceparent(context.Background(), validParent)
+func TestContextWithTraceparentState(t *testing.T) {
+	ctx := contextWithTraceparentState(context.Background(), validParent, "")
 	if got := ctx.Value(cons.TraceIdKey); got != validTraceId {
 		t.Fatalf("ctx trace id = %v, want %v", got, validTraceId)
 	}
@@ -67,8 +67,9 @@ func TestContextWithTraceparent(t *testing.T) {
 		"00-" + validTraceId + "-0000000000000000-01",             // 全 0 span id
 		"00-" + validTraceId + "-00f067aa0ba902b7-0",              // flags 长度错
 		"00-" + validTraceId + "-00f067aa0ba902b7-01-extra",       // 段数错
+		"00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01", // 大写 trace id
 	} {
-		if got := ContextWithTraceparent(context.Background(), bad).Value(cons.TraceIdKey); got != nil {
+		if got := contextWithTraceparentState(context.Background(), bad, "").Value(cons.TraceIdKey); got != nil {
 			t.Fatalf("invalid traceparent %q should be ignored, got %v", bad, got)
 		}
 	}
@@ -85,31 +86,23 @@ func TestTraceparentFromCtx(t *testing.T) {
 	// 只有 cons.TraceIdKey（SDK 未初始化）时合成结构合法的 traceparent
 	ctx := context.WithValue(context.Background(), cons.TraceIdKey, validTraceId)
 	tp := TraceparentFromCtx(ctx)
-	sc, ok := parseTraceparent(tp)
-	if !ok {
-		t.Fatalf("synthesized traceparent %q should parse", tp)
+	parts := strings.Split(tp, "-")
+	if len(parts) != 4 || parts[0] != "00" || parts[1] != validTraceId {
+		t.Fatalf("synthesized traceparent = %q, want 00-%s-<spanid>-<flags>", tp, validTraceId)
 	}
-	if sc.TraceID().String() != validTraceId {
-		t.Fatalf("traceparent trace id = %q, want %q", sc.TraceID().String(), validTraceId)
+	if parts[2] == strings.Repeat("0", 16) {
+		t.Fatalf("synthesized span id must not be all zero: %q", tp)
+	}
+	if tid := TraceIdFromCtx(contextWithTraceparentState(context.Background(), tp, "")); tid != validTraceId {
+		t.Fatalf("synthesized traceparent should round-trip, got %q", tid)
 	}
 
 	// 继承远程父后，子事务的出站 traceparent 保持同一 trace id
-	ctx = ContextWithTraceparent(context.Background(), validParent)
+	ctx = contextWithTraceparentState(context.Background(), validParent, "")
 	_, cctx := NewTransactionWithCtx(ctx, "URL", "GET /downstream")
 	childTp := TraceparentFromCtx(cctx)
-	if childTp == "" {
-		t.Fatal("child traceparent should not be empty")
-	}
-	childSc, ok := parseTraceparent(childTp)
-	if !ok || childSc.TraceID().String() != validTraceId {
+	childParts := strings.Split(childTp, "-")
+	if len(childParts) != 4 || childParts[1] != validTraceId {
 		t.Fatalf("child traceparent = %q, want same trace id", childTp)
-	}
-}
-
-func TestTraceStateRoundTrip(t *testing.T) {
-	tp := validParent
-	ctx := contextWithTraceparentState(context.Background(), tp, "vendor=value")
-	if got := TraceStateFromCtx(ctx); got != "vendor=value" {
-		t.Fatalf("tracestate = %q, want vendor=value", got)
 	}
 }

@@ -4,9 +4,7 @@ import (
 	"context"
 
 	"go.opentelemetry.io/otel/trace"
-	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
-	"google.golang.org/grpc/status"
 )
 
 // ContextFromIncomingMetadata 从 incoming gRPC metadata 提取 traceparent /
@@ -40,49 +38,10 @@ func OutgoingGRPCMetadata(ctx context.Context) metadata.MD {
 		return nil
 	}
 	md := metadata.Pairs(traceparentHeader, tp)
-	if ts := TraceStateFromCtx(ctx); ts != "" {
+	if ts := traceStateFromCtx(ctx); ts != "" {
 		md.Set(tracestateHeader, ts)
 	}
 	return md
-}
-
-// UnaryServerInterceptor 返回 gRPC Unary Server 拦截器：从 incoming metadata 接续
-// trace 链路、为每个 RPC 创建事务、按 handler 返回的 err 置状态并上报 span。
-// nameFn 返回事务名（建议传归一化函数）；为 nil 或返回空时回退 info.FullMethod。
-func UnaryServerInterceptor(nameFn func(*grpc.UnaryServerInfo) string) grpc.UnaryServerInterceptor {
-	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-		ctx = ContextFromIncomingMetadata(ctx)
-		tx, nctx := NewTransactionWithCtx(ctx, transactionTypeRPC, serverName(info, nameFn))
-
-		defer func() {
-			if rec := recover(); rec != nil {
-				tx.SetStatus(ERROR)
-				tx.Complete()
-				panic(rec)
-			}
-		}()
-
-		resp, err := handler(nctx, req)
-		if err != nil {
-			tx.SetStatus(ERROR)
-			tx.AddData("error", err.Error())
-		}
-		tx.AddData("grpc_code", status.Code(err).String())
-		tx.Complete()
-		return resp, err
-	}
-}
-
-func serverName(info *grpc.UnaryServerInfo, nameFn func(*grpc.UnaryServerInfo) string) string {
-	var got string
-	if nameFn != nil {
-		got = nameFn(info)
-	}
-	fallback := ""
-	if info != nil {
-		fallback = info.FullMethod
-	}
-	return resolveName(got, fallback)
 }
 
 func firstMD(md metadata.MD, key string) string {

@@ -20,11 +20,10 @@ const problemSeparator = " · "
 // fallbackProblemType 为错误类别推导失败时的兜底值，保证事件仍可按类型过滤。
 const fallbackProblemType = "error"
 
-// LogEvent 记录一条事件（span event / 无事务时独立 span）。
-// args 为可变段：偶数个按 k=v 成对解释，奇数个时最后一段用 "data" 键承载
-// （对齐 cat.LogEvent 的「多余内容并入 data」习惯）。
+// LogEvent 记录一条事件（span event / 无事务时独立 span）。args 按 cat 语义
+// 以换行拼接，放 data 键。
 func LogEvent(ctx context.Context, mtype, name string, args ...string) {
-	dogsdk.LogEvent(contextOrBackground(ctx), mtype, name, eventKVs(args)...)
+	dogsdk.LogEvent(contextOrBackground(ctx), mtype, name, "data", strings.Join(args, "\n"))
 }
 
 // LogError 记录一条错误事件，type 为从 err 推导的错误类别。
@@ -51,21 +50,6 @@ func contextOrBackground(ctx context.Context) context.Context {
 		return context.Background()
 	}
 	return ctx
-}
-
-// eventKVs 把 cat 风格的字符串可变段转成 SDK 需要的成对 kvs。
-func eventKVs(args []string) []string {
-	if len(args) == 0 {
-		return nil
-	}
-	kvs := make([]string, 0, len(args)+1)
-	for i := 0; i+1 < len(args); i += 2 {
-		kvs = append(kvs, args[i], args[i+1])
-	}
-	if len(args)%2 == 1 {
-		kvs = append(kvs, "data", args[len(args)-1])
-	}
-	return kvs
 }
 
 // sanitizeType 单行化 + 兜底：事件名会作为 dog 的事件类型/名称维度，换行会污染

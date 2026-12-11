@@ -34,9 +34,10 @@ func attrMap(kvs []attribute.KeyValue) map[string]string {
 	return out
 }
 
-func TestLogEventMapsArgsToKVs(t *testing.T) {
+func TestLogEventJoinsArgsIntoData(t *testing.T) {
 	ctx, rec, span := recordingCtx(t)
-	LogEvent(ctx, "Cache", "reload", "size", "1024", "trailing")
+	LogEvent(ctx, "Cache", "reload", "size", "1024")
+	LogEvent(ctx, "Cache", "empty")
 	span.End()
 
 	spans := rec.Ended()
@@ -44,18 +45,24 @@ func TestLogEventMapsArgsToKVs(t *testing.T) {
 		t.Fatalf("ended spans = %d, want 1", len(spans))
 	}
 	events := spans[0].Events()
-	if len(events) != 1 || events[0].Name != "reload" {
-		t.Fatalf("events = %+v, want single reload event", events)
+	if len(events) != 2 {
+		t.Fatalf("events = %d, want 2", len(events))
 	}
-	attrs := attrMap(events[0].Attributes)
-	if attrs[dogsdk.AttrEventType] != "Cache" {
-		t.Fatalf("event type = %q, want Cache", attrs[dogsdk.AttrEventType])
+
+	first := attrMap(events[0].Attributes)
+	if first[dogsdk.AttrEventType] != "Cache" {
+		t.Fatalf("event type = %q, want Cache", first[dogsdk.AttrEventType])
 	}
-	if attrs[dogsdk.AttrDataPrefix+"size"] != "1024" {
-		t.Fatalf("kv size = %q, want 1024", attrs[dogsdk.AttrDataPrefix+"size"])
+	if got := first[dogsdk.AttrDataPrefix+"data"]; got != "size\n1024" {
+		t.Fatalf("joined data = %q, want size\\n1024", got)
 	}
-	if attrs[dogsdk.AttrDataPrefix+"data"] != "trailing" {
-		t.Fatalf("odd arg should map to data key, got %q", attrs[dogsdk.AttrDataPrefix+"data"])
+	if events[0].Name != "reload" {
+		t.Fatalf("event name = %q, want reload", events[0].Name)
+	}
+
+	second := attrMap(events[1].Attributes)
+	if got, ok := second[dogsdk.AttrDataPrefix+"data"]; !ok || got != "" {
+		t.Fatalf("no-arg event data = %q (present=%v), want empty data key", got, ok)
 	}
 }
 
@@ -112,30 +119,6 @@ func TestLogErrorDerivesTypeFromError(t *testing.T) {
 	}
 	if events[0].Name != "PathError" {
 		t.Fatalf("event name = %q, want PathError", events[0].Name)
-	}
-}
-
-func TestEventKVs(t *testing.T) {
-	cases := []struct {
-		in   []string
-		want []string
-	}{
-		{nil, nil},
-		{[]string{"a", "1"}, []string{"a", "1"}},
-		{[]string{"a", "1", "b", "2"}, []string{"a", "1", "b", "2"}},
-		{[]string{"a", "1", "tail"}, []string{"a", "1", "data", "tail"}},
-		{[]string{"only"}, []string{"data", "only"}},
-	}
-	for _, c := range cases {
-		got := eventKVs(c.in)
-		if len(got) != len(c.want) {
-			t.Fatalf("eventKVs(%v) = %v, want %v", c.in, got, c.want)
-		}
-		for i := range got {
-			if got[i] != c.want[i] {
-				t.Fatalf("eventKVs(%v) = %v, want %v", c.in, got, c.want)
-			}
-		}
 	}
 }
 

@@ -1,7 +1,6 @@
 // Package dog 是 dog APM SDK 的薄门面：把 github.com/alomerry/dog/sdk 的
 // OTel 形态包装成 cat-go 的调用形状（NewTransactionWithCtx / LogEvent /
-// LogError / HTTPMiddleware / UnaryServerInterceptor），让存量 cat 调用点只需
-// 换 import 与极少改动即可迁移。
+// LogError / HTTPMiddleware），让存量 cat 调用点只需换 import 与极少改动即可迁移。
 //
 // 与 cat 的关键差异（均为刻意设计）：
 //   - trace id 来自 OTel span（32 位 hex），不再是 xid；未初始化时仍生成 xid
@@ -14,7 +13,6 @@ package dog
 
 import (
 	"context"
-	"sync/atomic"
 	"time"
 
 	dogsdk "github.com/alomerry/dog/sdk"
@@ -35,7 +33,7 @@ const (
 	transactionTypeRPC  = "RPC"
 )
 
-// shutdownTimeout 为调用方未给有效超时时的兜底退出等待时间。
+// shutdownTimeout 优雅退出时等待 SDK flush 的上限。
 const shutdownTimeout = 5 * time.Second
 
 // Transactor 表示一个 dog 风格的事务（调用段打点），形状与 cat.Transactor 一致。
@@ -50,45 +48,14 @@ type Transactor interface {
 	TraceId() string
 }
 
-// txnObserver 仅供包内测试断言事务生命周期与状态，生产环境恒为 nil。
-var txnObserver func(*transaction)
-
+// transaction 只是在 SDK 事务上补一个本地 trace id（SDK 的 Transaction 不暴露
+// trace id），其余行为全部委托 SDK。
 type transaction struct {
 	dogsdk.Transaction
-	traceId  string
-	status   string
-	complete atomic.Bool
-	// data 仅在测试观测缝启用时记录（生产恒为 nil，零额外分配）。
-	data map[string]string
+	traceId string
 }
 
 func (t *transaction) TraceId() string { return t.traceId }
-
-func (t *transaction) AddData(k, v string) {
-	t.Transaction.AddData(k, v)
-	if txnObserver != nil {
-		if t.data == nil {
-			t.data = make(map[string]string, 2)
-		}
-		t.data[k] = v
-	}
-}
-
-func (t *transaction) SetStatus(status string) {
-	t.status = status
-	t.Transaction.SetStatus(status)
-}
-
-// Complete 自身保证只观测/上报一次（SDK 内部同样幂等，这里是为了 observer 不被重复调用）。
-func (t *transaction) Complete() {
-	if !t.complete.CompareAndSwap(false, true) {
-		return
-	}
-	t.Transaction.Complete()
-	if txnObserver != nil {
-		txnObserver(t)
-	}
-}
 
 // ctxKeyTransaction 私有 ctx key，避免与其他组件的 string key 冲突。
 type ctxKeyTransaction struct{}
@@ -147,18 +114,12 @@ func TraceIdFromCtx(ctx context.Context) string {
 	return id
 }
 
-// Shutdown 刷新并关闭 SDK（优雅退出时挂在 main 的 defer 上）。timeout<=0 时
-// 兜底 shutdownTimeout；失败只记 Warn，不影响进程退出。
-func Shutdown(ctx context.Context, timeout time.Duration) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if timeout <= 0 {
-		timeout = shutdownTimeout
-	}
-	sctx, cancel := context.WithTimeout(ctx, timeout)
+// Shutdown 刷新并关闭 SDK（优雅退出时挂在 main 的 defer 上），失败只记 Warn，
+// 不影响进程退出。
+func Shutdown() {
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()
-	if err := dogsdk.Shutdown(sctx); err != nil {
+	if err := dogsdk.Shutdown(ctx); err != nil {
 		logrus.WithField("err", err).Warn("dog sdk shutdown failed")
 	}
 }
