@@ -6,6 +6,7 @@ const (
   ExtApollo     = "apollo"
   ExtOss        = "oss"
   ExtCat        = "cat"
+  ExtDog        = "dog"
   ExtNotify     = "notify"
   ExtLogger     = "logger"
   ExtRedis      = "redis"

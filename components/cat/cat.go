@@ -1,3 +1,8 @@
+// Package cat 是 CAT 风格的 APM 打点实现（点位经 Kafka/tsdb 异步上报）。
+//
+// Deprecated: 全仓已迁移到 dog APM（components/dog 门面 + cons.ExtDog +
+// components/ext/dog.go）。本包仅为存量调用点兼容保留，新代码不要再使用，
+// 也不要再调用 cat.Init（cat 服务已停更，点位不再有消费方）。
 package cat
 
 import (

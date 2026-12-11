@@ -14,6 +14,7 @@ var (
 
 	ignoreExtensionForLocal = []string{
 		cons.ExtCat,
+		cons.ExtDog,
 		cons.ExtMetric,
 		cons.ExtSysMonitor,
 	}

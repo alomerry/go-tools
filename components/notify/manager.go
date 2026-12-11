@@ -5,7 +5,7 @@ import (
   "fmt"
 	"sync"
   
-  "github.com/alomerry/go-tools/components/cat"
+  "github.com/alomerry/go-tools/components/dog"
   "github.com/alomerry/go-tools/static/cons/notify"
 )
 
@@ -74,7 +74,7 @@ func (m *Manager) WithNotifier(ctx context.Context, senderType notify.NotifySend
 	n, ok := m.notifiers[senderType]
 	m.mu.RUnlock()
 	if !ok {
-    cat.LogError(ctx, fmt.Errorf("%s notifier not found", senderType))
+    dog.LogError(ctx, fmt.Errorf("%s notifier not found", senderType))
     return NotifierWrapper{}
 	}
 

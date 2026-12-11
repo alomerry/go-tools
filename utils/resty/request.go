@@ -1,7 +1,7 @@
 package resty
 
 import (
-	"github.com/alomerry/go-tools/components/cat"
+	"github.com/alomerry/go-tools/components/dog"
 	"github.com/alomerry/go-tools/static/cons"
 	"github.com/go-resty/resty/v2"
 )
@@ -20,23 +20,23 @@ func DefaultRequestMiddleware(client *resty.Client, req *resty.Request) error {
 		}
 	}
 
-	_, ctx := cat.NewTransactionWithCtx(req.Context(), "URL", req.URL)
+	_, ctx := dog.NewTransactionWithCtx(req.Context(), "URL", req.URL)
 	req.SetContext(ctx)
 
 	return nil
 }
 
 func DefaultResponseMiddleware(client *resty.Client, resp *resty.Response) error {
-	tx := cat.TransactionFromCtx(resp.Request.Context())
+	tx := dog.TransactionFromCtx(resp.Request.Context())
 	if tx == nil {
 		return nil
 	}
 
 	if resp.StatusCode() >= 400 {
-		tx.SetStatus(cat.ERROR)
+		tx.SetStatus(dog.ERROR)
 		tx.AddData("status", resp.Status())
 	} else {
-		tx.SetStatus(cat.SUCCESS)
+		tx.SetStatus(dog.SUCCESS)
 	}
 
 	tx.Complete()

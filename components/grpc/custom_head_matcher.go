@@ -9,7 +9,10 @@ import (
 
 func CustomMatcher(key string) (string, bool) {
 	switch key {
-	case cons.TraceIdKey:
+	case cons.TraceIdKey,
+		// W3C Trace Context：dog 门面跨进程传播 traceparent，需透传进 gRPC metadata。
+		"traceparent",
+		"tracestate":
 		return key, true
 	default:
 		return runtime.DefaultHeaderMatcher(key)

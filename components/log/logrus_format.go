@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/alomerry/go-tools/components/cat"
+	"github.com/alomerry/go-tools/components/dog"
 	"github.com/alomerry/go-tools/static/cons"
 	"github.com/alomerry/go-tools/utils"
 	time2 "github.com/alomerry/go-tools/utils/time"
@@ -47,7 +47,7 @@ func (c *customFormatter) Format(entry *logrus.Entry) ([]byte, error) {
 	if entry.Context != nil {
 		traceId = utils.FromCtx(entry.Context, cons.TraceIdKey)
 		if len(traceId) == 0 {
-			traceId = cat.TraceIdFromCtx(entry.Context)
+			traceId = dog.TraceIdFromCtx(entry.Context)
 		}
 	}
 

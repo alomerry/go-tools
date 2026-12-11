@@ -3,7 +3,7 @@ package trace
 import (
 	"context"
 
-	"github.com/alomerry/go-tools/components/cat"
+	"github.com/alomerry/go-tools/components/dog"
 	"github.com/alomerry/go-tools/static/cons"
 	"github.com/alomerry/go-tools/utils"
 	"github.com/rs/xid"
@@ -16,7 +16,7 @@ func GetTraceId(ctx context.Context, defaultVal string) string {
 
 	tid := utils.FromCtx(ctx, cons.TraceIdKey)
 	if len(tid) == 0 {
-		tid = cat.TraceIdFromCtx(ctx)
+		tid = dog.TraceIdFromCtx(ctx)
 	}
 
 	if len(tid) == 0 {

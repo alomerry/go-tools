@@ -8,7 +8,7 @@ import (
 	"strings"
 	_ "unsafe"
 
-	"github.com/alomerry/go-tools/components/cat"
+	"github.com/alomerry/go-tools/components/dog"
 	"github.com/alomerry/go-tools/components/log"
 	"github.com/alomerry/go-tools/static/cons"
 	"github.com/alomerry/go-tools/static/env"
@@ -63,13 +63,13 @@ func (logHook) Fire(entry *logrus.Entry) error {
 		return nil
 	}
 
-	cat.AddData(entry.Context, strings.Join(append([]string{fmt.Sprintf("[%v]%s", entry.Level.String(), entry.Message)}, extra...), "\n"))
+	dog.AddData(entry.Context, strings.Join(append([]string{fmt.Sprintf("[%v]%s", entry.Level.String(), entry.Message)}, extra...), "\n"))
 	return nil
 }
 
 // reportProblem 为 problem 打点出口。包级变量仅为单测注入捕获 type/err/extra，
-// 生产行为固定指向 cat.LogErrorWithType。
-var reportProblem = cat.LogErrorWithType
+// 生产行为固定指向 dog.LogErrorWithType。
+var reportProblem = dog.LogErrorWithType
 
 //go:linkname getPackageName github.com/sirupsen/logrus.getPackageName
 func getPackageName(string) string
