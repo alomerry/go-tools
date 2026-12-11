@@ -46,7 +46,7 @@ func TestHTTPMiddlewareStatusWriter(t *testing.T) {
 	}
 }
 
-func TestHTTPMiddlewareRepanicsAfterComplete(t *testing.T) {
+func TestHTTPMiddlewareRepanics(t *testing.T) {
 	h := HTTPMiddleware(nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		panic("boom")
 	}))

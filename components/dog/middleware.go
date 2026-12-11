@@ -33,20 +33,14 @@ func HTTPMiddleware(nameFn func(*http.Request) string) func(http.Handler) http.H
 	}
 }
 
-// resolveName 归一化事务名：调用方归一化结果非空则采用，否则回退 fallback。
-func resolveName(got, fallback string) string {
-	if got != "" {
-		return got
-	}
-	return fallback
-}
-
+// requestName 归一化事务名：nameFn 归一化结果非空则采用，否则回退 "METHOD path"。
 func requestName(r *http.Request, nameFn func(*http.Request) string) string {
-	var got string
 	if nameFn != nil {
-		got = nameFn(r)
+		if name := nameFn(r); name != "" {
+			return name
+		}
 	}
-	return resolveName(got, r.Method+" "+r.URL.Path)
+	return r.Method + " " + r.URL.Path
 }
 
 // statusWriter 仅捕获响应状态码，透传写操作与 Flusher，不缓冲响应体。

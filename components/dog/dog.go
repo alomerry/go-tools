@@ -27,11 +27,9 @@ const (
 	ERROR   = "error"
 )
 
-// 事务类型，对齐 cat 的事务类型命名（problem 事件的事件类型另有约定，见 event.go）。
-const (
-	transactionTypeHTTP = "URL"
-	transactionTypeRPC  = "RPC"
-)
+// transactionTypeHTTP 为 HTTP 事务类型，对齐 cat 的事务类型命名（problem 事件的
+// 事件类型另有约定，见 event.go）。
+const transactionTypeHTTP = "URL"
 
 // shutdownTimeout 优雅退出时等待 SDK flush 的上限。
 const shutdownTimeout = 5 * time.Second
