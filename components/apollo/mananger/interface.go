@@ -17,5 +17,6 @@ type Manager interface {
 	KafkaCfg() *apollo2.KafkaConfig
   GitCfg() *apollo2.GitConfig
   GitToken(provider string) string
+  GitWebhookSecret(provider string) string
   RustFs() *model.Config
 }

@@ -26,4 +26,7 @@ type GitItemConfig struct {
 	HooksPath      string `json:"hooksPath"`
 	DeliveriesPath string `json:"deliveriesPath"`
 	RedeliverPath  string `json:"redeliverPath"`
+	// WebhookSecret 为该 provider 入站 webhook 验签密钥（目前仅 gitee.com
+	// 使用；空 = 未配置，调用方 fail-closed）。
+	WebhookSecret string `json:"webhookSecret"`
 }

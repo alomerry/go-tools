@@ -91,6 +91,14 @@ func (a *apolloCfgManager) GitToken(provider string) string {
   return ""
 }
 
+func (a *apolloCfgManager) GitWebhookSecret(provider string) string {
+  item, exists := a.GitCfg().Providers[provider]
+  if exists {
+    return item.WebhookSecret
+  }
+  return ""
+}
+
 func (a *apolloCfgManager) GetRedisConfig() *apollo2.RedisConfig {
   a.redisInitOnce.Do(func() {
     d, err := apollo.GetJson[apollo2.RedisConfig](apollo3.RedisConfig)
