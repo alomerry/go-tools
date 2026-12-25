@@ -77,9 +77,26 @@ func (c *CloudflareR2) UploadFromLocal(ctx context.Context, bucket, filePath, os
 	return resp, nil
 }
 
+// PutObject 经 R2 S3 兼容端点（https://<account>.r2.cloudflarestorage.com，
+// region=auto，见 newCloudflareR2）真实写入，语义与 RustFs.PutObject 对齐：
+// ContentType 按 contentTypeByObjectKey 推断，ContentLength 仅 objectSize>0
+// 时设置，错误原样透出；空 objectKey 前置拒绝不发请求（rust_fs 无此守卫，
+// R2 侧按库维护口径补齐）。
 func (c *CloudflareR2) PutObject(ctx context.Context, objectKey string, reader io.Reader, objectSize int64) error {
-	//TODO implement me
-	return errors.New("not implemented")
+	if objectKey == "" {
+		return errors.New("objectKey is empty")
+	}
+	input := &s3.PutObjectInput{
+		Bucket:      &c.bucket,
+		Key:         &objectKey,
+		Body:        reader,
+		ContentType: aws.String(contentTypeByObjectKey(objectKey)),
+	}
+	if objectSize > 0 {
+		input.ContentLength = aws.Int64(objectSize)
+	}
+	_, err := c.client.PutObject(ctx, input)
+	return err
 }
 
 func (c *CloudflareR2) GetObject(ctx context.Context, objectKey string) (io.ReadCloser, error) {
@@ -111,15 +128,55 @@ func (c *CloudflareR2) DownloadToFile(ctx context.Context, objectKey string) (st
 	return fileFullPath, nil
 }
 
+// RemoveObject 经 R2 S3 兼容端点（newCloudflareR2 构造口径）真实删除，
+// 语义与 RustFs.RemoveObject 对齐（DeleteObject，错误原样透出）；空
+// objectKey 前置拒绝不发请求（rust_fs 无此守卫，R2 侧按库维护口径补齐）。
 func (c *CloudflareR2) RemoveObject(ctx context.Context, objectKey string) error {
-	//TODO implement me
-	return errors.New("not implemented")
+	if objectKey == "" {
+		return errors.New("objectKey is empty")
+	}
+	_, err := c.client.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket: &c.bucket,
+		Key:    &objectKey,
+	})
+	return err
 }
 
+// StatObject 经 R2 S3 兼容端点（newCloudflareR2 构造口径）HeadObject 真实
+// 查询，字段填充与 RustFs.StatObject 逐字对齐（Key=objectKey，Size/
+// LastModified 直映射，ETag/ContentType 非 nil 才填）；对象不存在时错误
+// 原样透出 AWS SDK 错误（types.NotFound / APIError code="NotFound"，与
+// rust_fs 同口径，meta 无 NotFound 哨兵，可以 isNotFoundCode 判定）；空
+// objectKey 前置拒绝不发请求（rust_fs 无此守卫，R2 侧按库维护口径补齐）。
 func (c *CloudflareR2) StatObject(ctx context.Context, objectKey string) (meta.ObjectInfo, error) {
-	//TODO implement me
-	return meta.ObjectInfo{}, errors.New("not implemented")
+	if objectKey == "" {
+		return meta.ObjectInfo{}, errors.New("objectKey is empty")
+	}
+	resp, err := c.client.HeadObject(ctx, &s3.HeadObjectInput{
+		Bucket: &c.bucket,
+		Key:    &objectKey,
+	})
+	if err != nil {
+		return meta.ObjectInfo{}, err
+	}
+
+	info := meta.ObjectInfo{
+		Key:          objectKey,
+		Size:         aws.ToInt64(resp.ContentLength),
+		LastModified: aws.ToTime(resp.LastModified),
+	}
+	if resp.ETag != nil {
+		info.ETag = *resp.ETag
+	}
+	if resp.ContentType != nil {
+		info.ContentType = *resp.ContentType
+	}
+	return info, nil
 }
+
+// PresignedGetObject/PresignedPutObject 本轮保持 not implemented 存根：
+// 预签名 URL 的端点/寻址口径（R2 虚拟主机 vs 自定义域）未经真机验证，
+// 待确认后再实现，避免签出错误端点的 URL（见 rust_fs 同名实现口径）。
 
 func (c *CloudflareR2) PresignedGetObject(ctx context.Context, objectKey string, expiry time.Duration) (string, error) {
 	//TODO implement me
